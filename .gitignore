@@ -1,0 +1,19 @@
+# macOS
+.DS_Store
+
+# Xcode build output and per-user state
+build/
+DerivedData/
+*.xcuserstate
+xcuserdata/
+*.xcodeproj/project.xcworkspace/xcuserdata/
+
+# Release zips
+*.zip
+
+# GitHub Pages site lives in its own repo (<user>.github.io)
+site/
+
+# Python
+__pycache__/
+*.pyc
