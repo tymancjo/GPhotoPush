@@ -10,6 +10,7 @@ struct ContentView: View {
                     FoldersSection()
                     OptionsSection()
                     RcloneSection()
+                    ApplePhotosSection()
                     BaselineSection()
                 }
                 .padding(20)
@@ -57,7 +58,7 @@ private struct FoldersSection: View {
                     VStack(spacing: 8) {
                         Image(systemName: "folder.badge.plus").font(.largeTitle).foregroundStyle(.secondary)
                         Text("No folders yet").font(.headline)
-                        Text("Add your top-level photo folders. Each one becomes an album in Google Photos, with all subfolders included.")
+                        Text("Add your top-level photo folders. Each one becomes an album in Google Photos and/or Apple Photos, with all subfolders included.")
                             .font(.callout).foregroundStyle(.secondary).multilineTextAlignment(.center)
                     }
                     .frame(maxWidth: .infinity)
@@ -102,13 +103,12 @@ private struct FolderRow: View {
 
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
-                    Image(systemName: model.settings.libraryOnly ? "photo.on.rectangle" : "rectangle.stack")
+                    Image(systemName: "rectangle.stack")
                         .foregroundStyle(.secondary)
-                        .help(model.settings.libraryOnly ? "Uploads go to the library only" : "Album name in Google Photos")
+                        .help("Album name")
                     TextField("Album name", text: $source.album)
                         .textFieldStyle(.plain)
                         .font(.body.weight(.medium))
-                        .disabled(model.settings.libraryOnly)
                 }
                 Text(source.path)
                     .font(.caption)
@@ -120,7 +120,14 @@ private struct FolderRow: View {
 
             Spacer(minLength: 8)
 
-            PendingBadge(count: model.pending[source.id], enabled: source.enabled)
+            VStack(alignment: .trailing, spacing: 4) {
+                DestinationChip(destination: .google, isOn: $source.google,
+                                count: model.pending[source.id]?.google, active: source.enabled)
+                DestinationChip(destination: .apple, isOn: $source.apple,
+                                count: model.pending[source.id]?.apple, active: source.enabled)
+            }
+            .onChange(of: source.google) { model.refreshPending() }
+            .onChange(of: source.apple) { model.refreshPending() }
 
             Menu {
                 Button("Show in Finder") { model.reveal(source) }
@@ -139,18 +146,38 @@ private struct FolderRow: View {
     }
 }
 
-private struct PendingBadge: View {
+/// A small on/off pill per destination, showing how many files are waiting.
+private struct DestinationChip: View {
+    let destination: Destination
+    @Binding var isOn: Bool
     let count: Int?
-    let enabled: Bool
+    let active: Bool
+
     var body: some View {
         let n = count ?? 0
-        Text(count == nil ? "–" : n == 0 ? "up to date" : "\(n) new")
-            .font(.caption.weight(.medium))
+        let highlight = isOn && active && n > 0
+        Button { isOn.toggle() } label: {
+            HStack(spacing: 5) {
+                Image(systemName: isOn ? "checkmark.circle.fill" : "circle")
+                Text(destination.short)
+                if isOn {
+                    Text(count == nil ? "–" : n == 0 ? "✓" : "\(n)")
+                        .monospacedDigit()
+                        .fontWeight(.semibold)
+                }
+            }
+            .font(.caption)
             .padding(.horizontal, 8)
             .padding(.vertical, 3)
-            .background(n > 0 && enabled ? Color.accentColor.opacity(0.15) : Color.secondary.opacity(0.12),
+            .frame(minWidth: 96, alignment: .leading)
+            .background(highlight ? Color.accentColor.opacity(0.15) : Color.secondary.opacity(isOn ? 0.12 : 0.05),
                         in: Capsule())
-            .foregroundStyle(n > 0 && enabled ? Color.accentColor : Color.secondary)
+            .foregroundStyle(highlight ? Color.accentColor : isOn ? Color.primary : Color.secondary)
+        }
+        .buttonStyle(.plain)
+        .help(isOn
+              ? "\(destination.title): \(n == 0 ? "up to date" : "\(n) file(s) waiting") – click to turn off"
+              : "Click to also send this folder to \(destination.title)")
     }
 }
 
@@ -172,7 +199,7 @@ private struct OptionsSection: View {
                 .onChange(of: model.settings.limitDays) { model.refreshPending() }
                 .onChange(of: model.settings.days) { model.refreshPending() }
 
-                Toggle("Upload to library only (no albums)", isOn: $model.settings.libraryOnly)
+                Toggle("Google: upload to library only (no albums)", isOn: $model.settings.libraryOnly)
 
                 Divider()
 
@@ -233,22 +260,74 @@ private struct RcloneSection: View {
     }
 }
 
+// MARK: - Apple Photos
+
+private struct ApplePhotosSection: View {
+    @EnvironmentObject var model: AppModel
+
+    var body: some View {
+        Section {
+            Card {
+                LabeledContent("Access") {
+                    HStack {
+                        Image(systemName: model.appleStatus == .authorized ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                            .foregroundStyle(model.appleStatus == .authorized ? .green : .orange)
+                        Text(ApplePhotos.statusText)
+                        Spacer()
+                        if model.appleStatus == .notDetermined {
+                            Button("Allow access…") { model.requestApplePhotosAccess() }
+                        } else if model.appleStatus != .authorized {
+                            Button("Open Privacy Settings…") { model.openPhotosPrivacySettings() }
+                        }
+                    }
+                }
+                LabeledContent("Folder in Photos") {
+                    TextField("GPhotos Push", text: $model.settings.appleFolder)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(maxWidth: 220)
+                }
+                Text("Albums are created inside this folder in Apple Photos (leave empty for top level). Photos are copied into the library; your files are never moved. With iCloud Photos on, they sync to your other devices.")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        } header: {
+            SectionHeader("Apple Photos", systemImage: "photo.on.rectangle.angled")
+        }
+        .onAppear { model.refreshAppleStatus() }
+    }
+}
+
 // MARK: - Baseline
 
 private struct BaselineSection: View {
     @EnvironmentObject var model: AppModel
     @State private var date = DateComponents(calendar: .current, year: 2026, month: 8, day: 10).date ?? Date()
     @State private var confirm = false
+    @State private var target = "both"
+
+    private var destinations: [Destination] {
+        switch target {
+        case "google": return [.google]
+        case "apple": return [.apple]
+        default: return [.google, .apple]
+        }
+    }
 
     var body: some View {
         Section {
             Card {
-                Text("Skip files that are already in Google Photos (for example from the old Google Drive backup). Files modified before this date are recorded as uploaded, without uploading.")
+                Text("Skip files that are already in Google or Apple Photos (for example from the old Google Drive backup). Files modified before this date are recorded as uploaded, without uploading.")
                     .font(.callout).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                 HStack {
                     DatePicker("Older than", selection: $date, displayedComponents: .date)
                         .fixedSize()
+                    Picker("for", selection: $target) {
+                        Text("Google & Apple").tag("both")
+                        Text("Google").tag("google")
+                        Text("Apple").tag("apple")
+                    }
+                    .fixedSize()
                     Spacer()
                     Button("Mark as uploaded…") { confirm = true }
                         .disabled(model.isRunning || model.settings.sources.isEmpty)
@@ -262,7 +341,7 @@ private struct BaselineSection: View {
         }
         .confirmationDialog("Mark all files modified before \(date.formatted(date: .long, time: .omitted)) as already uploaded?",
                             isPresented: $confirm) {
-            Button("Mark as uploaded") { model.markDone(before: date) }
+            Button("Mark as uploaded") { model.markDone(before: date, destinations: destinations) }
         } message: {
             Text("They won't be uploaded. Use this once, for photos that are already in Google Photos.")
         }

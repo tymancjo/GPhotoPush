@@ -175,6 +175,7 @@
 				INFOPLIST_KEY_CFBundleDisplayName = "GPhotos Push";
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.photography";
 				INFOPLIST_KEY_LSUIElement = YES;
+				INFOPLIST_KEY_NSPhotoLibraryUsageDescription = "GPhotos Push adds photos from your chosen folders to Apple Photos albums.";
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/../Frameworks",
@@ -200,6 +201,7 @@
 				INFOPLIST_KEY_CFBundleDisplayName = "GPhotos Push";
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.photography";
 				INFOPLIST_KEY_LSUIElement = YES;
+				INFOPLIST_KEY_NSPhotoLibraryUsageDescription = "GPhotos Push adds photos from your chosen folders to Apple Photos albums.";
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/../Frameworks",

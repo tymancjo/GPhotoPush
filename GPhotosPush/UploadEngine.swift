@@ -14,7 +14,8 @@ struct ScanResult: Sendable {
 }
 
 struct RunSummary: Sendable {
-    var uploaded = 0
+    var google = 0
+    var apple = 0
     var failed = 0
     var waitingICloud = 0
     var cancelled = false
@@ -77,8 +78,8 @@ enum UploadEngine {
         "\(album)\t\(rel)\t\(size)"
     }
 
-    static func loadState() -> Set<String> {
-        guard let text = try? String(contentsOf: Paths.state, encoding: .utf8) else { return [] }
+    static func loadState(_ d: Destination) -> Set<String> {
+        guard let text = try? String(contentsOf: Paths.state(d), encoding: .utf8) else { return [] }
         var set = Set<String>()
         for line in text.split(separator: "\n", omittingEmptySubsequences: true) {
             let parts = line.split(separator: "\t", omittingEmptySubsequences: false)
@@ -87,17 +88,18 @@ enum UploadEngine {
         return set
     }
 
-    static func appendState(album: String, items: [Candidate]) {
+    static func appendState(_ d: Destination, album: String, items: [Candidate]) {
         guard !items.isEmpty else { return }
         Paths.ensureBase()
+        let url = Paths.state(d)
         let text = items.map { stateKey(album, $0.rel, $0.size) + "\n" }.joined()
         guard let data = text.data(using: .utf8) else { return }
-        if let h = try? FileHandle(forWritingTo: Paths.state) {
+        if let h = try? FileHandle(forWritingTo: url) {
             defer { try? h.close() }
             _ = try? h.seekToEnd()
             try? h.write(contentsOf: data)
         } else {
-            try? data.write(to: Paths.state)
+            try? data.write(to: url)
         }
     }
 
@@ -202,81 +204,155 @@ enum UploadEngine {
 
     // MARK: whole run
 
+    static func cutoff(_ s: AppSettings) -> Date? {
+        s.limitDays ? Date().addingTimeInterval(-Double(s.days) * 86_400) : nil
+    }
+
     static func run(settings: AppSettings, dryRun: Bool, box: ProcessBox,
                     log: @escaping @Sendable (String) -> Void) -> RunSummary {
         var summary = RunSummary()
-        let done = loadState()
-        let newer: Date? = settings.limitDays
-            ? Date().addingTimeInterval(-Double(settings.days) * 86_400) : nil
-        var dataless: [Candidate] = []
+        var dataless: [String: Candidate] = [:]
 
-        for source in settings.sources where source.enabled {
-            if box.cancelled { summary.cancelled = true; break }
-            guard source.exists else { log("⚠︎ \(source.album): folder not found – \(source.path)"); continue }
-
-            let scan = scan(source, done: done, newerThan: newer)
-            dataless += scan.dataless
-            if scan.found.isEmpty { log("\(source.album): nothing new"); continue }
-            log("\(source.album): \(scan.found.count) new file(s)")
-
-            let dest = destination(settings, album: source.album)
-            let groups = Dictionary(grouping: scan.found, by: { $0.dir })
-            for dir in groups.keys.sorted(by: { $0.path < $1.path }) {
-                if box.cancelled { summary.cancelled = true; break }
-                let items = groups[dir]!
-                let relDir = items[0].rel.contains("/") ? (items[0].rel as NSString).deletingLastPathComponent : "."
-                log("  ↑ \(relDir) – \(items.count) file(s)")
-                let ok = uploadGroup(dir: dir, names: items.map(\.name), dest: dest,
-                                     settings: settings, dryRun: dryRun, box: box, log: log)
-                if ok {
-                    if !dryRun { appendState(album: source.album, items: items) }
-                    summary.uploaded += items.count
-                } else if box.cancelled {
-                    summary.cancelled = true
-                } else {
-                    log("  ✖ upload failed for \(relDir) – will retry next run")
-                    summary.failed += items.count
-                }
+        // Apple first: it's local and fast.
+        if settings.uses(.apple) && !box.cancelled {
+            if ApplePhotos.authorized {
+                runApple(settings: settings, dryRun: dryRun, box: box, summary: &summary,
+                         dataless: &dataless, log: log)
+            } else {
+                log("✖ [Apple] No access to Photos (\(ApplePhotos.statusText)). Allow it in the Apple Photos section.")
             }
         }
 
+        if settings.uses(.google) && !box.cancelled {
+            if FileManager.default.isExecutableFile(atPath: settings.rclonePath) {
+                runGoogle(settings: settings, dryRun: dryRun, box: box, summary: &summary,
+                          dataless: &dataless, log: log)
+            } else {
+                log("✖ [Google] rclone not found at \(settings.rclonePath) – brew install rclone")
+            }
+        }
+        if box.cancelled { summary.cancelled = true }
+
         summary.waitingICloud = dataless.count
         if !dataless.isEmpty && !summary.cancelled {
-            log("☁︎ \(dataless.count) file(s) are only in iCloud – asking macOS to download them; they'll upload next run.")
+            log("☁︎ \(dataless.count) file(s) are only in iCloud – asking macOS to download them; they'll go up next run.")
             if !dryRun {
-                for c in dataless {
-                    runProcess("/usr/bin/brctl", ["download", c.dir.appendingPathComponent(c.name).path],
-                               box: nil, log: { _ in })
+                for path in dataless.keys {
+                    runProcess("/usr/bin/brctl", ["download", path], box: nil, log: { _ in })
                 }
             }
         }
         return summary
     }
 
-    /// Records every file modified before `date` as already uploaded (no upload).
-    static func markDone(before date: Date, settings: AppSettings,
+    private static func runGoogle(settings: AppSettings, dryRun: Bool, box: ProcessBox,
+                                  summary: inout RunSummary, dataless: inout [String: Candidate],
+                                  log: @escaping @Sendable (String) -> Void) {
+        let done = loadState(.google)
+        for source in settings.sources where source.sends(to: .google) {
+            if box.cancelled { return }
+            guard source.exists else { log("⚠︎ [Google] \(source.album): folder not found – \(source.path)"); continue }
+
+            let scan = scan(source, done: done, newerThan: cutoff(settings))
+            for c in scan.dataless { dataless[c.dir.appendingPathComponent(c.name).path] = c }
+            if scan.found.isEmpty { log("[Google] \(source.album): nothing new"); continue }
+            log("[Google] \(source.album): \(scan.found.count) new file(s)")
+
+            let dest = destination(settings, album: source.album)
+            let groups = Dictionary(grouping: scan.found, by: { $0.dir })
+            for dir in groups.keys.sorted(by: { $0.path < $1.path }) {
+                if box.cancelled { return }
+                let items = groups[dir]!
+                let relDir = items[0].rel.contains("/") ? (items[0].rel as NSString).deletingLastPathComponent : "."
+                log("  ↑ \(relDir) – \(items.count) file(s)")
+                let ok = uploadGroup(dir: dir, names: items.map(\.name), dest: dest,
+                                     settings: settings, dryRun: dryRun, box: box, log: log)
+                if ok {
+                    if !dryRun { appendState(.google, album: source.album, items: items) }
+                    summary.google += items.count
+                } else if !box.cancelled {
+                    log("  ✖ [Google] upload failed for \(relDir) – will retry next run")
+                    summary.failed += items.count
+                }
+            }
+        }
+    }
+
+    private static func runApple(settings: AppSettings, dryRun: Bool, box: ProcessBox,
+                                 summary: inout RunSummary, dataless: inout [String: Candidate],
+                                 log: @escaping @Sendable (String) -> Void) {
+        let done = loadState(.apple)
+        for source in settings.sources where source.sends(to: .apple) {
+            if box.cancelled { return }
+            guard source.exists else { log("⚠︎ [Apple] \(source.album): folder not found – \(source.path)"); continue }
+
+            let scan = scan(source, done: done, newerThan: cutoff(settings))
+            for c in scan.dataless { dataless[c.dir.appendingPathComponent(c.name).path] = c }
+            if scan.found.isEmpty { log("[Apple] \(source.album): nothing new"); continue }
+            log("[Apple] \(source.album): \(scan.found.count) new file(s)")
+
+            if dryRun {
+                for c in scan.found.prefix(200) { log("  + \(c.rel)") }
+                if scan.found.count > 200 { log("  … and \(scan.found.count - 200) more") }
+                summary.apple += scan.found.count
+                continue
+            }
+
+            guard let album = ApplePhotos.findOrCreateAlbum(source.album, folder: settings.appleFolder, log: log) else {
+                summary.failed += scan.found.count
+                continue
+            }
+
+            let files = scan.found.sorted { $0.rel < $1.rel }
+            var progress = 0
+            for start in stride(from: 0, to: files.count, by: ApplePhotos.batchSize) {
+                if box.cancelled { return }
+                let batch = Array(files[start..<min(start + ApplePhotos.batchSize, files.count)])
+                let results = ApplePhotos.importFiles(batch, album: album, log: log)
+                let added = zip(batch, results).filter { $0.1 }.map { $0.0 }
+                appendState(.apple, album: source.album, items: added)
+                summary.apple += added.count
+                summary.failed += batch.count - added.count
+                progress += batch.count
+                log("  ↑ \(source.album): \(progress)/\(files.count)")
+            }
+        }
+    }
+
+    /// Records every file modified before `date` as already sent to the given destinations (no upload).
+    static func markDone(before date: Date, destinations: [Destination], settings: AppSettings,
                          log: @escaping @Sendable (String) -> Void) -> Int {
-        let done = loadState()
         var total = 0
-        for source in settings.sources where source.enabled && source.exists {
-            let r = scan(source, done: done, olderThan: date)
-            let items = r.found + r.dataless
-            appendState(album: source.album, items: items)
-            log("\(source.album): \(items.count) file(s) marked as already uploaded")
-            total += items.count
+        for d in destinations {
+            let done = loadState(d)
+            for source in settings.sources where source.sends(to: d) && source.exists {
+                let r = scan(source, done: done, olderThan: date)
+                let items = r.found + r.dataless
+                appendState(d, album: source.album, items: items)
+                log("[\(d.short)] \(source.album): \(items.count) file(s) marked as already uploaded")
+                total += items.count
+            }
         }
         return total
     }
 
-    /// Counts pending files per source (for the UI).
-    static func pendingCounts(settings: AppSettings) -> [UUID: Int] {
-        let done = loadState()
-        let newer: Date? = settings.limitDays
-            ? Date().addingTimeInterval(-Double(settings.days) * 86_400) : nil
-        var out: [UUID: Int] = [:]
+    /// Counts pending files per source and destination (for the UI).
+    static func pendingCounts(settings: AppSettings) -> [UUID: PendingCount] {
+        let doneG = loadState(.google)
+        let doneA = loadState(.apple)
+        let newer = cutoff(settings)
+        var out: [UUID: PendingCount] = [:]
         for s in settings.sources where s.exists {
-            let r = scan(s, done: done, newerThan: newer)
-            out[s.id] = r.found.count + r.dataless.count
+            var p = PendingCount()
+            if s.google {
+                let r = scan(s, done: doneG, newerThan: newer)
+                p.google = r.found.count + r.dataless.count
+            }
+            if s.apple {
+                let r = scan(s, done: doneA, newerThan: newer)
+                p.apple = r.found.count + r.dataless.count
+            }
+            out[s.id] = p
         }
         return out
     }

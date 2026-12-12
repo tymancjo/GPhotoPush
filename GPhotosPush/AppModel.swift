@@ -1,6 +1,7 @@
 import Foundation
 import AppKit
 import ServiceManagement
+import Photos
 
 @MainActor
 final class AppModel: ObservableObject {
@@ -9,7 +10,8 @@ final class AppModel: ObservableObject {
     @Published private(set) var isScanning = false
     @Published private(set) var status = "Idle"
     @Published private(set) var log: [LogLine] = []
-    @Published private(set) var pending: [UUID: Int] = [:]
+    @Published private(set) var pending: [UUID: PendingCount] = [:]
+    @Published private(set) var appleStatus: PHAuthorizationStatus = ApplePhotos.status
     @Published var launchAtLogin: Bool = SMAppService.mainApp.status == .enabled
 
     private let box = ProcessBox()
@@ -17,7 +19,10 @@ final class AppModel: ObservableObject {
     private let maxLogLines = 3000
 
     var totalPending: Int {
-        settings.sources.filter(\.enabled).reduce(0) { $0 + (pending[$1.id] ?? 0) }
+        settings.sources.filter(\.enabled).reduce(0) { total, s in
+            let p = pending[s.id] ?? PendingCount()
+            return total + (s.google ? p.google : 0) + (s.apple ? p.apple : 0)
+        }
     }
     var rcloneFound: Bool { FileManager.default.isExecutableFile(atPath: settings.rclonePath) }
 
@@ -92,7 +97,7 @@ final class AppModel: ObservableObject {
     }
 
     func revealDataFolder() {
-        NSWorkspace.shared.activateFileViewerSelecting([Paths.state.deletingLastPathComponent()])
+        NSWorkspace.shared.activateFileViewerSelecting([Paths.base])
     }
 
     // MARK: actions
@@ -112,25 +117,30 @@ final class AppModel: ObservableObject {
 
     func run(dryRun: Bool = false, automatic: Bool = false) {
         guard !isRunning else { return }
-        guard rcloneFound else {
-            appendLog("✖ rclone not found at \(settings.rclonePath). Install it with `brew install rclone` or set the path in Settings.")
-            status = "rclone not found"
-            return
-        }
-        guard settings.sources.contains(where: \.enabled) else {
+        guard settings.sources.contains(where: { $0.enabled && ($0.google || $0.apple) }) else {
             appendLog("Add at least one folder first.")
             return
+        }
+        if settings.uses(.google) && !rcloneFound {
+            appendLog("⚠︎ rclone not found at \(settings.rclonePath) – Google uploads will be skipped.")
         }
         isRunning = true
         box.reset()
         status = dryRun ? "Dry run…" : "Uploading…"
         appendLog("── \(automatic ? "Automatic" : dryRun ? "Dry" : "Manual") run started ──")
-        let snap = settings
         let box = self.box
         let log = logger
-        Task.detached(priority: .userInitiated) {
-            let s = UploadEngine.run(settings: snap, dryRun: dryRun, box: box, log: log)
-            await MainActor.run { self.finish(s, dryRun: dryRun) }
+        Task {
+            // Ask for Photos access the first time (shows the macOS prompt).
+            if settings.uses(.apple) && ApplePhotos.status == .notDetermined && !dryRun {
+                _ = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
+                appleStatus = ApplePhotos.status
+            }
+            let snap = settings
+            let s = await Task.detached(priority: .userInitiated) {
+                UploadEngine.run(settings: snap, dryRun: dryRun, box: box, log: log)
+            }.value
+            finish(s, dryRun: dryRun)
         }
     }
 
@@ -138,7 +148,11 @@ final class AppModel: ObservableObject {
         // let queued log lines land first
         DispatchQueue.main.async { [self] in
             MainActor.assumeIsolated {
-                var parts = ["\(s.uploaded) \(dryRun ? "would upload" : "uploaded")"]
+                let head = dryRun ? "Would send" : "Sent"
+                var parts: [String] = []
+                if settings.uses(.google) { parts.append("Google \(s.google)") }
+                if settings.uses(.apple) { parts.append("Apple \(s.apple)") }
+                parts = [parts.isEmpty ? "Nothing to send" : "\(head): " + parts.joined(separator: ", ")]
                 if s.failed > 0 { parts.append("\(s.failed) failed") }
                 if s.waitingICloud > 0 { parts.append("\(s.waitingICloud) waiting for iCloud") }
                 let text = (s.cancelled ? "Stopped – " : "") + parts.joined(separator: ", ")
@@ -160,14 +174,14 @@ final class AppModel: ObservableObject {
         box.cancel()
     }
 
-    func markDone(before date: Date) {
+    func markDone(before date: Date, destinations: [Destination]) {
         guard !isRunning else { return }
         isRunning = true
         status = "Marking older files…"
         let snap = settings
         let log = logger
         Task.detached {
-            let n = UploadEngine.markDone(before: date, settings: snap, log: log)
+            let n = UploadEngine.markDone(before: date, destinations: destinations, settings: snap, log: log)
             await MainActor.run {
                 DispatchQueue.main.async {
                     MainActor.assumeIsolated {
@@ -193,6 +207,24 @@ final class AppModel: ObservableObject {
         Task.detached {
             let code = UploadEngine.runProcess(path, ["lsd", "\(remote):"], box: nil, log: log)
             log(code == 0 ? "✔ Connection OK" : "✖ rclone exited with code \(code) – check `rclone config`")
+        }
+    }
+
+    // MARK: Apple Photos access
+
+    func requestApplePhotosAccess() {
+        Task {
+            _ = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
+            appleStatus = ApplePhotos.status
+            if appleStatus != .authorized { openPhotosPrivacySettings() }
+        }
+    }
+
+    func refreshAppleStatus() { appleStatus = ApplePhotos.status }
+
+    func openPhotosPrivacySettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Photos") {
+            NSWorkspace.shared.open(url)
         }
     }
 
